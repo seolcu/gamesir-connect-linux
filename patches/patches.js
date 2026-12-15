@@ -1,4 +1,4 @@
-// Linux port patch list. Paths are relative to resources/.
+// Linux port patch list for GameSir Connect 1.17.7. Paths are relative to resources/.
 // replace: [search string, replacement, expected count (default 1)]
 // If the original changes and the count differs, the build fails
 // (prevents silently applying a wrong patch).
@@ -46,8 +46,9 @@ module.exports = [
     file: 'app/dist/electron/main.js',
     marker: 'gs-linux:services',
     replace: [[
-      '{key:"initializeServices",value:function(){TS(),Ul.init(),qd.init(),this.startHeartbeat()}}',
-      '{key:"initializeServices",value:function(){TS();for(const s of[Ul,qd])try{s.init()}catch(e){ja.a.warn("service init skipped on linux:",e&&e.message)}this.startHeartbeat()}}',
+      // G: USB/HID device monitor, V: sapjoyuniapis v1.0.16 SDK, H: T4N2 SDK, S.a: electron-log
+      '{key:"initializeServices",value:function(){G.a.init(),V.a.init(),H.a.init(),this.startHeartbeat()}}',
+      '{key:"initializeServices",value:function(){G.a.init();for(const s of[V.a,H.a])try{s.init()}catch(e){S.a.warn("service init skipped on linux:",e&&e.message)}this.startHeartbeat()}}',
     ]],
   },
   {
@@ -55,8 +56,8 @@ module.exports = [
     file: 'app/dist/electron/main.js',
     marker: 'gs-linux:disks',
     replace: [[
-      `return new Promise((e,t)=>{try{lS.exec('powershell -command "Get-WmiObject Win32_LogicalDisk`,
-      `if(globalThis.__gsLinux)return globalThis.__gsLinux.listUbootDisks();return new Promise((e,t)=>{try{lS.exec('powershell -command "Get-WmiObject Win32_LogicalDisk`,
+      `return new Promise((e,t)=>{try{d.exec('powershell -command "Get-WmiObject Win32_LogicalDisk`,
+      `if(globalThis.__gsLinux)return globalThis.__gsLinux.listUbootDisks();return new Promise((e,t)=>{try{d.exec('powershell -command "Get-WmiObject Win32_LogicalDisk`,
     ]],
   },
   {
@@ -64,8 +65,9 @@ module.exports = [
     file: 'app/dist/electron/main.js',
     marker: 'gs-linux:jlutil',
     replace: [[
-      '};const lS=r(121),cS=r(1),dS=r(7),{app:pS}=r(3);let fS=null;',
-      '};globalThis.__gsLinux&&(uS=globalThis.__gsLinux.wrapJlUtil(uS));const lS=r(121),cS=r(1),dS=r(7),{app:pS}=r(3);let fS=null;',
+      // End of the JieLi util module (exports.default = {JL_upgradeInit, ..., getGamepadDiskType})
+      'indexOf("br27uboot"));return r&&e.ret==s.default.JL_ERROR_KEY_MISMATCH?-2:r&&!t?1:t||r?0:-1}}},',
+      'indexOf("br27uboot"));return r&&e.ret==s.default.JL_ERROR_KEY_MISMATCH?-2:r&&!t?1:t||r?0:-1}};globalThis.__gsLinux&&(t.default=globalThis.__gsLinux.wrapJlUtil(t.default))},',
     ]],
   },
   {
@@ -73,8 +75,8 @@ module.exports = [
     file: 'app/dist/electron/main.js',
     marker: 'gs-linux:worker',
     replace: [[
-      'o=se("udiskUpgradWoker.js")',
-      'o=se(globalThis.__gsLinux?"linux/udiskUpgradeWorker.js":"udiskUpgradWoker.js")',
+      'u=i("udiskUpgradWoker.js")',
+      'u=i(globalThis.__gsLinux?"linux/udiskUpgradeWorker.js":"udiskUpgradWoker.js")',
     ]],
   },
 ];

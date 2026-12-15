@@ -16,6 +16,7 @@ gamesir-connect
 ```
 
 Requirements: `curl 7z unzip node npm openssl python3` (uv is used if available).
+The patches target GameSir Connect **1.17.7** (the build fails if a newer release changes the patched code).
 When a new version comes out, run `./build.sh` again. The app's built-in auto-update is disabled.
 
 ## How it works
