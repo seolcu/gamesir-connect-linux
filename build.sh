@@ -15,7 +15,7 @@ NODE_HID_VER=2.2.0
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
-for c in curl 7z unzip node npm openssl sha256sum base64; do
+for c in curl 7z unzip node npm openssl sha256sum base64 python3; do
   command -v "$c" >/dev/null || die "required command not found: $c"
 done
 
@@ -80,7 +80,12 @@ cp "$res/app-update.yml" "$stage/resources/" 2>/dev/null || true
 # 5. Replace native modules with Linux builds
 log "Replacing native modules"
 nm="$stage/resources/app/node_modules"
-fetch() { [[ -f "$CACHE/$1" ]] || curl -fsSL -o "$CACHE/$1" "$2"; }
+fetch() {
+  if [[ ! -f "$CACHE/$1" ]]; then
+    curl -fsSL -o "$CACHE/$1.part" "$2"
+    mv "$CACHE/$1.part" "$CACHE/$1"
+  fi
+}
 fetch "node-hid-$NODE_HID_VER.tgz" "https://github.com/node-hid/node-hid/releases/download/v$NODE_HID_VER/node-hid-v$NODE_HID_VER-napi-v3-linux-x64.tar.gz"
 # Remove Windows binaries: node-gyp-build prefers build/Release over prebuilds
 find "$nm" \( -path '*/bin/win32-*' -o -path '*/build/Release' \) -prune -exec rm -rf {} +
@@ -116,6 +121,7 @@ fi
 
 # 8. Install
 log "Installing to $PREFIX"
+mkdir -p "$(dirname "$PREFIX")"
 rm -rf "$PREFIX.new"
 mv "$stage" "$PREFIX.new"
 rm -rf "$PREFIX"
@@ -123,6 +129,7 @@ mv "$PREFIX.new" "$PREFIX"
 chmod 4755 "$PREFIX/chrome-sandbox" 2>/dev/null || true
 
 install -Dm755 "$HERE/gamesir-connect" "$HOME/.local/bin/gamesir-connect"
+mkdir -p "$HOME/.local/share/applications"
 sed "s|@PREFIX@|$PREFIX|g; s|@BIN@|$HOME/.local/bin/gamesir-connect|g" "$HERE/gamesir-connect.desktop.in" \
   > "$HOME/.local/share/applications/gamesir-connect.desktop"
 install -Dm644 "$PREFIX/resources/app/dist/electron/static/icon.ico" "$PREFIX/icon.ico"
