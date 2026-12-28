@@ -38,13 +38,21 @@ if [[ -e "$target" && "$target" != "$own_dir" && ! -f "$target/resources/dfu/lin
     || die "PREFIX exists and is not a GameSir Connect install, refusing to replace it: $PREFIX"
 fi
 
+# A mount point cannot be moved aside. Say so now instead of after the whole build.
+if mountpoint -q "$target" 2>/dev/null; then
+  die "PREFIX is a mount point, use a directory inside it instead: $PREFIX"
+fi
+
 mkdir -p "$CACHE"
 work="$(mktemp -d)"
 swap=""
 cleanup() {
+  trap '' INT TERM HUP  # a second signal must not stop the restore
   # swap/old is the user's previous install. Put it back first if nothing took its place.
   if [[ -n "$swap" && -e "$swap/old" && ! -e "$target" ]]; then
     mv "$swap/old" "$target" || true
+  elif [[ -n "$swap" && -e "$swap/old" && ! -e "$swap/new" ]]; then
+    rm -rf "$swap/old" || true  # interrupted right after the new install took its place
   fi
   rm -rf "$work"
   if [[ -n "$swap" ]]; then
@@ -55,7 +63,15 @@ cleanup() {
     fi
   fi
 }
+# bash runs this once the current command has finished, so no mv is still running during cleanup.
+on_signal() {
+  cleanup
+  trap - EXIT
+  exit "$1"
+}
 trap cleanup EXIT
+# TERM and HUP are only trapped for the swap: until then they stop a long download at once.
+trap 'on_signal 130' INT
 
 # 1. Official installer (the supported release, verified against the pinned sha512)
 if [[ -n "${INSTALLER:-}" ]]; then
@@ -150,15 +166,21 @@ fi
 # 8. Install
 log "Installing to $PREFIX"
 mkdir -p "$(dirname "$target")"
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 swap="$(mktemp -d "$target.swap.XXXXXX")"
 mv "$stage" "$swap/new"
+# Finish the new copy before the swap, so that it is complete whenever it is in place.
+chmod 4755 "$swap/new/chrome-sandbox" 2>/dev/null || true
+install -Dm644 "$swap/new/resources/app/dist/electron/static/icon.ico" "$swap/new/icon.ico"
 # Move the previous install aside instead of deleting it first, so cleanup can restore it.
 if [[ -e "$target" ]]; then
   mv "$target" "$swap/old"
 fi
 mv "$swap/new" "$target" || die "could not move the new install to $target"
+# Only quick steps are left. Finish them, or the launcher may not point at the new install.
+trap '' INT TERM HUP
 rm -rf "$swap" || true  # cleanup reports anything left behind
-chmod 4755 "$PREFIX/chrome-sandbox" 2>/dev/null || true
 
 launcher="$HOME/.local/bin/gamesir-connect"
 install -Dm755 "$HERE/gamesir-connect" "$launcher"
@@ -170,11 +192,15 @@ if [[ "$PREFIX" != "$default_prefix" ]]; then
   printf '%s\n' "${script/"$line"/"$baked"}" > "$launcher"
 fi
 mkdir -p "$HOME/.local/share/applications"
+# Exec needs quotes around a path with special characters, and %% for a percent sign.
+exec_path="${launcher//%/%%}"
+if [[ "$launcher" == *[!A-Za-z0-9_@%+=:,./-]* ]]; then
+  exec_path="\"$(printf '%s' "$exec_path" | sed 's/[\\"`$]/\\&/g')\""
+fi
 # A desktop entry writes a backslash as \\. Then escape what is special in a sed replacement.
-icon_prefix="$(printf '%s' "${PREFIX//\\/\\\\}" | sed 's/[\\&|]/\\&/g')"
-sed "s|@PREFIX@|$icon_prefix|g; s|@BIN@|$HOME/.local/bin/gamesir-connect|g" "$HERE/gamesir-connect.desktop.in" \
+desktop_escape() { printf '%s' "${1//\\/\\\\}" | sed 's/[\\&|]/\\&/g'; }
+sed "s|@PREFIX@|$(desktop_escape "$PREFIX")|g; s|@BIN@|$(desktop_escape "$exec_path")|g" "$HERE/gamesir-connect.desktop.in" \
   > "$HOME/.local/share/applications/gamesir-connect.desktop"
-install -Dm644 "$PREFIX/resources/app/dist/electron/static/icon.ico" "$PREFIX/icon.ico"
 
 log "Done. Run: gamesir-connect"
 if [[ ! -f /etc/udev/rules.d/70-gamesir.rules ]]; then
