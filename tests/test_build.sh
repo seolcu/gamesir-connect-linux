@@ -4,7 +4,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
-trap 'chmod -R u+w "$TMP"; rm -rf "$TMP"' EXIT
+trap 'chmod -R u+rwX "$TMP"; rm -rf "$TMP"' EXIT
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -312,8 +312,8 @@ test_rebuild_trailing_slash() {
 test_launcher_custom_prefix() {
   local t="$TMP/t7"
   setup_env "$t"
-  run_build "$t" "my apps/gs & co's" >/dev/null
-  local app="$t/my apps/gs & co's"
+  run_build "$t" "my apps/gs\\s & co's|x" >/dev/null
+  local app="$t/my apps/gs\\s & co's|x"
   printf '#!/usr/bin/env bash\necho launched\n' > "$app/electron"
   local out
   out="$(env -u GAMESIR_CONNECT_PREFIX HOME="$t/home" "$t/home/.local/bin/gamesir-connect" 2>&1)" || true
@@ -321,7 +321,7 @@ test_launcher_custom_prefix() {
   if GAMESIR_CONNECT_PREFIX="$t/none" HOME="$t/home" "$t/home/.local/bin/gamesir-connect" >/dev/null 2>&1; then
     fail "GAMESIR_CONNECT_PREFIX no longer overrides the installed path"
   fi
-  grep -qxF "Icon=$app/icon.ico" "$t/home/.local/share/applications/gamesir-connect.desktop" \
+  grep -qxF "Icon=${app//\\/\\\\}/icon.ico" "$t/home/.local/share/applications/gamesir-connect.desktop" \
     || fail "desktop entry Icon path is wrong"
   echo "PASS: test_launcher_custom_prefix"
 }
@@ -396,11 +396,91 @@ test_undeletable_old_install() {
   echo "PASS: test_undeletable_old_install"
 }
 
+# Test 12: a default path that links to unrelated files is refused; an empty or installed
+# target, or a linked parent directory, still installs.
+test_symlinked_default_prefix() {
+  local t="$TMP/t12"
+  setup_env "$t"
+  local share="$t/home/.local/share"
+  local link="$share/gamesir-connect"
+  mkdir -p "$share" "$t/games" "$t/empty"
+  echo keep > "$t/games/save"
+  ln -s "$t/games" "$link"
+  if run_build "$t" "" >/dev/null 2>&1; then
+    fail "expected build.sh to refuse a default path linked to unrelated files"
+  fi
+  [[ -f "$t/games/save" ]] || fail "unrelated files were deleted"
+
+  ln -sfn "$t/empty" "$link"
+  run_build "$t" "" >/dev/null || fail "install into an empty link target failed"
+  run_build "$t" "" >/dev/null || fail "reinstall into a linked install failed"
+  [[ -L "$link" && -x "$t/empty/electron" ]] || fail "link target did not receive the install"
+
+  rm -rf "$share"
+  mkdir -p "$t/disk/gamesir-connect"
+  touch "$t/disk/gamesir-connect/partial"
+  ln -s "$t/disk" "$share"
+  run_build "$t" "" >/dev/null || fail "default install under a linked parent was refused"
+  [[ -x "$t/disk/gamesir-connect/electron" ]] || fail "app was not installed under the linked parent"
+  echo "PASS: test_symlinked_default_prefix"
+}
+
+# Test 13: a directory whose contents cannot be listed is not treated as empty.
+test_refuses_unreadable_dir() {
+  if [[ "$(id -u)" == 0 ]]; then
+    echo "SKIP: test_refuses_unreadable_dir (root ignores directory permissions)"
+    return
+  fi
+  local t="$TMP/t13"
+  setup_env "$t"
+  mkdir -p "$t/private"
+  echo keep > "$t/private/notes"
+  chmod 0300 "$t/private"
+  if run_build "$t" "$t/private" >/dev/null 2>&1; then
+    fail "expected build.sh to refuse an unreadable directory"
+  fi
+  chmod 0700 "$t/private" 2>/dev/null || fail "directory was moved or removed"
+  [[ -f "$t/private/notes" ]] || fail "unrelated files were deleted"
+  echo "PASS: test_refuses_unreadable_dir"
+}
+
+# Test 14: a signal during the swap leaves the previous install in place.
+test_interrupted_swap_restores() {
+  local real_mv sig t
+  real_mv="$(type -P mv)"
+  for sig in TERM HUP; do
+    t="$TMP/t14-$sig"
+    setup_env "$t"
+    run_build "$t" "$t/app" >/dev/null
+    touch "$t/app/previous"
+    rm "$t/bin/mv"
+    # Signal build.sh instead of moving the new copy onto PREFIX.
+    cat > "$t/bin/mv" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == *new && "\$2" == "$t/app" && ! -e "$t/signalled" ]]; then
+  touch "$t/signalled"
+  kill -$sig "\$PPID"
+  exit 1
+fi
+exec "$real_mv" "\$@"
+EOF
+    chmod +x "$t/bin/mv"
+    if run_build "$t" "$t/app" >/dev/null 2>&1; then
+      fail "expected build.sh to stop on $sig"
+    fi
+    [[ -f "$t/signalled" ]] || fail "$sig was never sent"
+    [[ -f "$t/app/previous" && -x "$t/app/electron" ]] || fail "previous install was lost on $sig"
+    [[ -z "$(find "$t" -maxdepth 1 -name 'app?*')" ]] || fail "temporary directories were left behind"
+  done
+  echo "PASS: test_interrupted_swap_restores"
+}
+
 # Run every test, or only the ones named on the command line.
 if [[ $# -eq 0 ]]; then
   set -- test_missing_python3 test_atomic_fetch test_fresh_install_dirs \
     test_downloads_supported_release test_rejects_wrong_installer \
     test_rebuild_trailing_slash test_launcher_custom_prefix test_symlinked_prefix \
-    test_refuses_unrelated_dir test_failed_swap_keeps_install test_undeletable_old_install
+    test_refuses_unrelated_dir test_failed_swap_keeps_install test_undeletable_old_install \
+    test_symlinked_default_prefix test_refuses_unreadable_dir test_interrupted_swap_restores
 fi
 for t in "$@"; do "$t"; done
