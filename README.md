@@ -15,6 +15,7 @@ sudo install -m644 70-gamesir.rules /etc/udev/rules.d/ \
 gamesir-connect
 ```
 
+To install elsewhere, run `PREFIX=/path/to/gamesir-connect ./build.sh` (pass it again when you rebuild). The path must be new, empty or an earlier install.
 Requirements: `curl 7z unzip node npm openssl python3` (uv is used if available).
 The patches target GameSir Connect **1.17.7**, so `build.sh` always downloads that release, even when GameSir has published a newer one.
 To update, pull this repository and run `./build.sh` again. The app's built-in auto-update is disabled.

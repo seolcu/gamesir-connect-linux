@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # GameSir Connect (Linux repack) launcher
-PREFIX="${GAMESIR_CONNECT_PREFIX:-$HOME/.local/share/gamesir-connect}"
+DEFAULT_PREFIX="$HOME/.local/share/gamesir-connect"
+PREFIX="${GAMESIR_CONNECT_PREFIX:-$DEFAULT_PREFIX}"
 [[ -x "$PREFIX/electron" ]] || { echo "Not installed. Run build.sh first." >&2; exit 1; }
 exec "$PREFIX/electron" "$@"
