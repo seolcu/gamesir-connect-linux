@@ -217,6 +217,82 @@ test_fresh_install_dirs() {
   echo "PASS: test_fresh_install_dirs"
 }
 
-test_missing_python3
-test_atomic_fetch
-test_fresh_install_dirs
+# Stub the update server: it advertises a newer release than the patches support, and serves
+# both. Each fake installer holds its own version; openssl|base64 maps it to that release's sha512.
+setup_update_server() {
+  local bin="$1/bin"
+  mv "$bin/curl" "$bin/curl-files"
+  cat > "$bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+url="${!#}"
+printf '%s\n' "$url" >> "$CURL_LOG"
+case "$url" in
+  */latest.yml)
+    printf 'version: 9.9.9\npath: 9.9.9/GameSir Connect Setup 9.9.9.exe\nsha512: sha512-of-9.9.9\n'
+    ;;
+  *Setup*.exe)
+    while [[ "$1" != "-o" ]]; do shift; done
+    ver="${url##*%20}"
+    printf '%s' "${SERVED_VERSION:-${ver%.exe}}" > "$2"
+    ;;
+  *) exec "$(dirname "$0")/curl-files" "$@" ;;
+esac
+EOF
+  cat > "$bin/openssl" <<'EOF'
+#!/usr/bin/env bash
+exec cat "${!#}"
+EOF
+  cat > "$bin/base64" <<'EOF'
+#!/usr/bin/env bash
+ver="$(cat)"
+case "$ver" in
+  1.17.7) printf '6laYQZNWdPsHZZgJdxly4DvbpXSmbvLU4MchAfJk/MrmZIY2onKDqELB2ElAVJzsn1u3pJSMlaxaZr5Kpeoh3A==' ;;
+  *) printf 'sha512-of-%s' "$ver" ;;
+esac
+EOF
+  chmod +x "$bin/curl" "$bin/openssl" "$bin/base64"
+}
+
+# Test 4: the release the patches target is installed even when the feed advertises a newer one.
+test_downloads_supported_release() {
+  local t="$TMP/t4"
+  setup_env "$t" 1
+  setup_update_server "$t"
+  local target
+  target="$(sed -n 's/^.*patch list for GameSir Connect \([0-9.]*[0-9]\)\..*/\1/p' "$REPO_ROOT/patches/patches.js")"
+  [[ -n "$target" ]] || fail "could not read the target version from patches.js"
+
+  PATH="$t/bin" HOME="$t/home" CACHE="$t/cache" PREFIX="$t/prefix" CURL_LOG="$t/curl.log" \
+    "$REPO_ROOT/build.sh" >/dev/null || fail "build.sh failed"
+
+  grep -q "/$target/GameSir%20Connect%20Setup%20$target.exe" "$t/curl.log" \
+    || fail "expected release $target to be downloaded, got: $(grep 'Setup' "$t/curl.log")"
+  if grep -q '9\.9\.9' "$t/curl.log"; then
+    fail "an unsupported newer release was downloaded"
+  fi
+  [[ -x "$t/prefix/electron" ]] || fail "app was not installed"
+  echo "PASS: test_downloads_supported_release"
+}
+
+# Test 5: an installer that does not match the expected sha512 is rejected before installing.
+test_rejects_wrong_installer() {
+  local t="$TMP/t5"
+  setup_env "$t" 1
+  setup_update_server "$t"
+  local err
+  if err="$(PATH="$t/bin" HOME="$t/home" CACHE="$t/cache" PREFIX="$t/prefix" CURL_LOG="$t/curl.log" \
+      SERVED_VERSION=tampered "$REPO_ROOT/build.sh" 2>&1)"; then
+    fail "expected build.sh to reject an installer with the wrong sha512"
+  fi
+  grep -q "installer sha512 mismatch" <<<"$err" || fail "expected sha512 mismatch, got: $err"
+  [[ ! -e "$t/prefix" ]] || fail "app was installed from a mismatched installer"
+  echo "PASS: test_rejects_wrong_installer"
+}
+
+# Run every test, or only the ones named on the command line.
+if [[ $# -eq 0 ]]; then
+  set -- test_missing_python3 test_atomic_fetch test_fresh_install_dirs \
+    test_downloads_supported_release test_rejects_wrong_installer
+fi
+for t in "$@"; do "$t"; done

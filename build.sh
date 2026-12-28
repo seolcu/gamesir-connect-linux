@@ -9,6 +9,10 @@ PREFIX="${PREFIX:-$HOME/.local/share/gamesir-connect}"
 CACHE="${CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gamesir-connect-build}"
 FEED="https://pc-connect-update.gamesir-cdn.com"
 
+# The release patches/patches.js is written for. Newer releases rename the minified code and
+# change the firmware update flow, so retarget the patches before changing these two values.
+APP_VER=1.17.7
+APP_SHA512="6laYQZNWdPsHZZgJdxly4DvbpXSmbvLU4MchAfJk/MrmZIY2onKDqELB2ElAVJzsn1u3pJSMlaxaZr5Kpeoh3A=="
 ELECTRON_VER=13.6.9
 NODE_HID_VER=2.2.0
 
@@ -23,26 +27,20 @@ mkdir -p "$CACHE"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# 1. Official installer (verified against the sha512 in latest.yml)
+# 1. Official installer (the supported release, verified against the pinned sha512)
 if [[ -n "${INSTALLER:-}" ]]; then
   setup="$INSTALLER"
   log "Using provided installer: $setup"
 else
-  log "Checking update feed"
-  feed="$(curl -fsSL "$FEED/latest.yml" | tr -d '\r')"
-  ver="$(sed -n 's/^version: *//p' <<<"$feed")"
-  rel="$(sed -n 's/^path: *//p' <<<"$feed")"
-  sha="$(sed -n 's/^sha512: *//p' <<<"$feed")"
-  [[ -n "$ver" && -n "$rel" && -n "$sha" ]] || die "failed to parse latest.yml"
-  setup="$CACHE/GameSir-Connect-Setup-$ver.exe"
-  if [[ ! -f "$setup" ]] || [[ "$(openssl dgst -sha512 -binary "$setup" | base64 -w0)" != "$sha" ]]; then
-    log "Downloading GameSir Connect $ver"
-    curl -fL --progress-bar -o "$setup.part" "$FEED/${rel// /%20}"
+  setup="$CACHE/GameSir-Connect-Setup-$APP_VER.exe"
+  if [[ ! -f "$setup" ]] || [[ "$(openssl dgst -sha512 -binary "$setup" | base64 -w0)" != "$APP_SHA512" ]]; then
+    log "Downloading GameSir Connect $APP_VER"
+    curl -fL --progress-bar -o "$setup.part" "$FEED/$APP_VER/GameSir%20Connect%20Setup%20$APP_VER.exe"
     mv "$setup.part" "$setup"
   fi
   got="$(openssl dgst -sha512 -binary "$setup" | base64 -w0)"
-  [[ "$got" == "$sha" ]] || die "installer sha512 mismatch"
-  log "sha512 verified ($ver)"
+  [[ "$got" == "$APP_SHA512" ]] || die "installer sha512 mismatch"
+  log "sha512 verified ($APP_VER)"
 fi
 
 # 2. Unpack the installer

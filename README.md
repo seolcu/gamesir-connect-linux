@@ -16,14 +16,14 @@ gamesir-connect
 ```
 
 Requirements: `curl 7z unzip node npm openssl python3` (uv is used if available).
-The patches target GameSir Connect **1.17.7** (the build fails if a newer release changes the patched code).
-When a new version comes out, run `./build.sh` again. The app's built-in auto-update is disabled.
+The patches target GameSir Connect **1.17.7**, so `build.sh` always downloads that release, even when GameSir has published a newer one.
+To update, pull this repository and run `./build.sh` again. The app's built-in auto-update is disabled.
 
 ## How it works
 
 | Step | Details |
 |---|---|
-| Download | Installer verified against the sha512 in `pc-connect-update.gamesir-cdn.com/latest.yml` |
+| Download | Installer 1.17.7 from `pc-connect-update.gamesir-cdn.com`, verified against the sha512 pinned in `build.sh` |
 | Runtime | Same Electron as the original, 13.6.9 (linux-x64, sha256 verified) |
 | node-hid | Replaced with the official N-API prebuild (hidraw backend) |
 | usb-detection | Prebuild has symbol mismatches with Electron 13.6.9 → JS implementation polling `/sys/bus/usb` (`patches/overrides/usb-detection`) |
