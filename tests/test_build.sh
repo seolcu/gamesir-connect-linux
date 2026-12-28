@@ -475,12 +475,180 @@ EOF
   echo "PASS: test_interrupted_swap_restores"
 }
 
+# Check that $1/app is one complete install with nothing left beside it.
+check_one_install() {
+  local t="$1" what="$2"
+  [[ -x "$t/app/electron" && -f "$t/app/icon.ico" ]] || fail "$what: no complete install in place"
+  [[ ! -e "$t/app/new" && ! -e "$t/app/old" ]] || fail "$what: the two installs were mixed"
+  [[ -z "$(find "$t" -maxdepth 1 -name 'app?*')" ]] || fail "$what: temporary directories were left behind"
+}
+
+# Test 15: a signal to build.sh around either move of the swap ends with one complete install.
+# The stubs fix the order. mv sends the signal before or after moving. If build.sh starts its
+# cleanup while mv is still running, mv does its move in the middle of that cleanup.
+test_signal_around_swap() {
+  local sig move when what t status
+  for sig in INT TERM HUP; do
+    for move in old new; do
+      for when in before after; do
+        what="$sig $when moving the $move install"
+        t="$TMP/t15-$sig-$move-$when"
+        setup_env "$t"
+        run_build "$t" "$t/app" >/dev/null
+        touch "$t/app/previous"
+        rm "$t/bin/mv" "$t/bin/rmdir"
+        cat > "$t/bin/mv" <<EOF
+#!/usr/bin/env bash
+case "$move \$1 \$2" in
+  "old $t/app "*/old | "new "*"/new $t/app") ;;
+  "new "*"/old $t/app") "$(type -P mv)" "\$@"; exec "$t/bin/wait-for-move" ;;
+  *) exec "$(type -P mv)" "\$@" ;;
+esac
+[[ $when == before ]] || "$(type -P mv)" "\$@"
+touch "$t/signalled"
+kill -$sig "\$PPID"
+if [[ $when == before ]]; then
+  # A build.sh that waits for this command never starts cleaning up, so give up after a while.
+  for ((i = 0; i < 25; i++)); do [[ ! -e "$t/cleaning" ]] || break; "$(type -P sleep)" 0.02; done
+  "$(type -P mv)" "\$@"
+  touch "$t/moved"
+fi
+EOF
+        cat > "$t/bin/wait-for-move" <<EOF
+#!/usr/bin/env bash
+[[ $when == before ]] || exit 0
+touch "$t/cleaning"
+for ((i = 0; i < 250; i++)); do [[ ! -e "$t/moved" ]] || break; "$(type -P sleep)" 0.02; done
+EOF
+        cat > "$t/bin/rmdir" <<EOF
+#!/usr/bin/env bash
+"$t/bin/wait-for-move"
+exec "$(type -P rmdir)" "\$@"
+EOF
+        chmod +x "$t/bin/mv" "$t/bin/rmdir" "$t/bin/wait-for-move"
+        status=0
+        run_build "$t" "$t/app" >/dev/null 2>&1 || status=$?
+        [[ -f "$t/signalled" ]] || fail "$what: the signal was never sent"
+        check_one_install "$t" "$what"
+        [[ "$status" != 0 ]] || fail "$what: build.sh reported success"
+      done
+    done
+  done
+  echo "PASS: test_signal_around_swap"
+}
+
+# Test 16: a second signal while the previous install is being restored does not stop that.
+test_second_signal_during_restore() {
+  local sig t status
+  for sig in INT TERM HUP; do
+    t="$TMP/t16-$sig"
+    setup_env "$t"
+    run_build "$t" "$t/app" >/dev/null
+    touch "$t/app/previous"
+    rm "$t/bin/mv"
+    # Like Ctrl-C in a terminal, the second signal reaches both build.sh and the running mv.
+    cat > "$t/bin/mv" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  */new" $t/app") kill -TERM "\$PPID"; exit 1 ;;
+  */old" $t/app") touch "$t/signalled"; kill -$sig "\$PPID" "\$\$" ;;
+esac
+exec "$(type -P mv)" "\$@"
+EOF
+    chmod +x "$t/bin/mv"
+    status=0
+    run_build "$t" "$t/app" >/dev/null 2>&1 || status=$?
+    [[ -f "$t/signalled" ]] || fail "$sig was never sent"
+    check_one_install "$t" "second signal $sig"
+    [[ -f "$t/app/previous" ]] || fail "second signal $sig: previous install was lost"
+    [[ "$status" != 0 ]] || fail "second signal $sig: build.sh reported success"
+  done
+  echo "PASS: test_second_signal_during_restore"
+}
+
+# Test 17: a signal after the swap does not leave a launcher that points at the wrong path.
+test_signal_after_swap() {
+  local sig t out
+  for sig in INT TERM HUP; do
+    t="$TMP/t17-$sig"
+    setup_env "$t"
+    rm "$t/bin/install"
+    cat > "$t/bin/install" <<EOF
+#!/usr/bin/env bash
+"$(type -P install)" "\$@"
+if [[ "\${!#}" == "$t/home/.local/bin/gamesir-connect" ]]; then
+  touch "$t/signalled"
+  kill -$sig "\$PPID"
+fi
+EOF
+    chmod +x "$t/bin/install"
+    run_build "$t" "$t/app" >/dev/null 2>&1 || true
+    [[ -f "$t/signalled" ]] || fail "$sig was never sent"
+    check_one_install "$t" "$sig after the swap"
+    printf '#!/usr/bin/env bash\necho launched\n' > "$t/app/electron"
+    out="$(env -u GAMESIR_CONNECT_PREFIX HOME="$t/home" "$t/home/.local/bin/gamesir-connect" 2>&1)" || true
+    [[ "$out" == launched ]] || fail "$sig after the swap: launcher did not start the install: $out"
+  done
+  echo "PASS: test_signal_after_swap"
+}
+
+# Test 18: the menu entry runs the launcher when HOME has characters that are special in Exec.
+test_desktop_exec_quoting() {
+  local t="$TMP/t18"
+  setup_env "$t"
+  touch "$t/setup.exe"
+  # Each HOME is followed by how Exec writes it. In order: quote for Exec, double % (a field
+  # code), double backslashes (string escape).
+  local pairs=(
+    'my home' 'my home'
+    'a & b'\''s|"q" $x `y` 100% b\s' 'a & b'\''s|\\"q\\" \\$x \\`y\\` 100%% b\\\\s'
+  )
+  local i entry
+  for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+    PATH="$t/bin" HOME="$t/${pairs[i]}" CACHE="$t/cache" PREFIX="$t/app" INSTALLER="$t/setup.exe" \
+      "$REPO_ROOT/build.sh" >/dev/null || fail "build failed with HOME: ${pairs[i]}"
+    entry="$t/${pairs[i]}/.local/share/applications/gamesir-connect.desktop"
+    grep -qxF "Exec=\"$t/${pairs[i + 1]}/.local/bin/gamesir-connect\"" "$entry" \
+      || fail "Exec is not quoted correctly: $(grep '^Exec=' "$entry")"
+  done
+  echo "PASS: test_desktop_exec_quoting"
+}
+
+# Test 19: a PREFIX that leads to a mount point is refused before anything is downloaded.
+test_refuses_mount_point() {
+  local t="$TMP/t19"
+  setup_env "$t"
+  mkdir -p "$t/disk"
+  ln -s "$t/disk" "$t/link"
+  # Real mounts need root, so stub what mountpoint and mv do for one.
+  cat > "$t/bin/mountpoint" <<EOF
+#!/usr/bin/env bash
+[[ "\${!#}" == "$t/disk" ]]
+EOF
+  rm "$t/bin/mv"
+  cat > "$t/bin/mv" <<EOF
+#!/usr/bin/env bash
+[[ "\$1" != "$t/disk" ]] || { echo "mv: cannot move: Device or resource busy" >&2; exit 1; }
+exec "$(type -P mv)" "\$@"
+EOF
+  chmod +x "$t/bin/mountpoint" "$t/bin/mv"
+  local out
+  if out="$(run_build "$t" "$t/link" 2>&1)"; then
+    fail "expected build.sh to refuse a mount point"
+  fi
+  [[ "$out" == *"PREFIX is a mount point"* ]] || fail "expected a mount point error, got: $out"
+  [[ ! -e "$t/cache" ]] || fail "the build started before the mount point was refused"
+  echo "PASS: test_refuses_mount_point"
+}
+
 # Run every test, or only the ones named on the command line.
 if [[ $# -eq 0 ]]; then
   set -- test_missing_python3 test_atomic_fetch test_fresh_install_dirs \
     test_downloads_supported_release test_rejects_wrong_installer \
     test_rebuild_trailing_slash test_launcher_custom_prefix test_symlinked_prefix \
     test_refuses_unrelated_dir test_failed_swap_keeps_install test_undeletable_old_install \
-    test_symlinked_default_prefix test_refuses_unreadable_dir test_interrupted_swap_restores
+    test_symlinked_default_prefix test_refuses_unreadable_dir test_interrupted_swap_restores \
+    test_signal_around_swap test_second_signal_during_restore test_signal_after_swap \
+    test_desktop_exec_quoting test_refuses_mount_point
 fi
 for t in "$@"; do "$t"; done
