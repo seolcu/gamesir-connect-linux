@@ -4,7 +4,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+w "$TMP"; rm -rf "$TMP"' EXIT
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -153,7 +153,7 @@ EOF
 
   chmod +x "$bin"/*
 
-  for util in env bash dirname basename mkdir mktemp rm mv cp find head grep cut sed tr tar gzip chmod install touch cat; do
+  for util in env bash dirname basename mkdir mktemp rm mv cp find head grep cut sed tr tar gzip chmod install touch cat realpath rmdir; do
     local target
     target="$(command -v "$util")"
     ln -s "$target" "$bin/$util"
@@ -290,9 +290,117 @@ test_rejects_wrong_installer() {
   echo "PASS: test_rejects_wrong_installer"
 }
 
+# Run build.sh offline against the stubs in $1, installing to $2 (relative paths resolve in $1).
+run_build() {
+  local t="$1"
+  touch "$t/setup.exe"
+  (cd "$t" && PATH="$t/bin" HOME="$t/home" CACHE="$t/cache" PREFIX="$2" INSTALLER="$t/setup.exe" \
+    "$REPO_ROOT/build.sh")
+}
+
+# Test 6: rebuilding with a trailing slash on PREFIX keeps a working install.
+test_rebuild_trailing_slash() {
+  local t="$TMP/t6"
+  setup_env "$t"
+  run_build "$t" "$t/app" >/dev/null
+  run_build "$t" "$t/app/" >/dev/null 2>&1 || fail "rebuild with a trailing slash failed"
+  [[ -x "$t/app/electron" ]] || fail "install was lost"
+  echo "PASS: test_rebuild_trailing_slash"
+}
+
+# Test 7: the installed launcher and desktop entry find a custom, relative PREFIX with spaces.
+test_launcher_custom_prefix() {
+  local t="$TMP/t7"
+  setup_env "$t"
+  run_build "$t" "my apps/gs & co's" >/dev/null
+  local app="$t/my apps/gs & co's"
+  printf '#!/usr/bin/env bash\necho launched\n' > "$app/electron"
+  local out
+  out="$(env -u GAMESIR_CONNECT_PREFIX HOME="$t/home" "$t/home/.local/bin/gamesir-connect" 2>&1)" || true
+  [[ "$out" == launched ]] || fail "launcher did not start the custom install: $out"
+  if GAMESIR_CONNECT_PREFIX="$t/none" HOME="$t/home" "$t/home/.local/bin/gamesir-connect" >/dev/null 2>&1; then
+    fail "GAMESIR_CONNECT_PREFIX no longer overrides the installed path"
+  fi
+  grep -qxF "Icon=$app/icon.ico" "$t/home/.local/share/applications/gamesir-connect.desktop" \
+    || fail "desktop entry Icon path is wrong"
+  echo "PASS: test_launcher_custom_prefix"
+}
+
+# Test 8: a symlinked PREFIX stays a symlink and its target gets the install.
+test_symlinked_prefix() {
+  local t="$TMP/t8"
+  setup_env "$t"
+  mkdir -p "$t/disk/app"
+  ln -s "$t/disk/app" "$t/link"
+  run_build "$t" "$t/link" >/dev/null
+  [[ -L "$t/link" ]] || fail "symlinked PREFIX was replaced by a directory"
+  [[ -x "$t/disk/app/electron" ]] || fail "symlink target did not receive the install"
+  echo "PASS: test_symlinked_prefix"
+}
+
+# Test 9: a directory that is not an install is never replaced.
+test_refuses_unrelated_dir() {
+  local t="$TMP/t9"
+  setup_env "$t"
+  mkdir -p "$t/docs"
+  echo keep > "$t/docs/notes"
+  if run_build "$t" "$t/docs" >/dev/null 2>&1; then
+    fail "expected build.sh to refuse an unrelated directory"
+  fi
+  [[ -f "$t/docs/notes" ]] || fail "unrelated files were deleted"
+  echo "PASS: test_refuses_unrelated_dir"
+}
+
+# Test 10: if moving the new install into place fails, the previous one is restored.
+test_failed_swap_keeps_install() {
+  local t="$TMP/t10"
+  setup_env "$t"
+  run_build "$t" "$t/app" >/dev/null
+  touch "$t/app/previous"
+  local real_mv
+  real_mv="$(type -P mv)"
+  rm "$t/bin/mv"
+  # Fail the first move of a new copy onto PREFIX, once.
+  cat > "$t/bin/mv" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == *new && "\$2" == "$t/app" && ! -e "$t/failed" ]]; then
+  touch "$t/failed"
+  exit 1
+fi
+exec "$real_mv" "\$@"
+EOF
+  chmod +x "$t/bin/mv"
+  if run_build "$t" "$t/app" >/dev/null 2>&1; then
+    fail "expected build.sh to fail when the final move fails"
+  fi
+  [[ -f "$t/failed" ]] || fail "the final move was never attempted"
+  [[ -f "$t/app/previous" && -x "$t/app/electron" ]] || fail "previous install was lost"
+  [[ -z "$(find "$t" -maxdepth 1 -name 'app?*')" ]] || fail "temporary directories were left behind"
+  echo "PASS: test_failed_swap_keeps_install"
+}
+
+# Test 11: an old install that cannot be fully deleted does not break the new one.
+test_undeletable_old_install() {
+  if [[ "$(id -u)" == 0 ]]; then
+    echo "SKIP: test_undeletable_old_install (root ignores directory permissions)"
+    return
+  fi
+  local t="$TMP/t11"
+  setup_env "$t"
+  run_build "$t" "$t/app" >/dev/null
+  mkdir "$t/app/locked"
+  touch "$t/app/locked/file"
+  chmod a-w "$t/app/locked"
+  run_build "$t" "$t/app" >/dev/null 2>&1 || fail "rebuild failed"
+  [[ -x "$t/app/electron" && -f "$t/app/icon.ico" ]] || fail "install was left broken"
+  echo "PASS: test_undeletable_old_install"
+}
+
 # Run every test, or only the ones named on the command line.
 if [[ $# -eq 0 ]]; then
   set -- test_missing_python3 test_atomic_fetch test_fresh_install_dirs \
-    test_downloads_supported_release test_rejects_wrong_installer
+    test_downloads_supported_release test_rejects_wrong_installer \
+    test_rebuild_trailing_slash test_launcher_custom_prefix test_symlinked_prefix \
+    test_refuses_unrelated_dir test_failed_swap_keeps_install test_undeletable_old_install
 fi
 for t in "$@"; do "$t"; done

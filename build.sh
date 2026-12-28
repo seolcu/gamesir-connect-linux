@@ -19,13 +19,34 @@ NODE_HID_VER=2.2.0
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
-for c in curl 7z unzip node npm openssl sha256sum base64 python3; do
+for c in curl 7z unzip node npm openssl sha256sum base64 python3 realpath; do
   command -v "$c" >/dev/null || die "required command not found: $c"
 done
 
+# PREFIX is written into the launcher and desktop entry, so make it absolute without a trailing
+# slash. target additionally resolves symlinks: replacing it keeps a symlinked PREFIX in place.
+[[ "$PREFIX" == /* ]] || PREFIX="$PWD/$PREFIX"
+while [[ "$PREFIX" == ?*/ ]]; do PREFIX="${PREFIX%/}"; done
+target="$(realpath -m -- "$PREFIX")"
+# Installing replaces the whole directory, so never do that to something we did not create.
+default_prefix="$HOME/.local/share/gamesir-connect"
+if [[ -e "$target" && "$target" != "$(realpath -m -- "$default_prefix")" && ! -f "$target/resources/dfu/linux/jlemu.py" ]]; then
+  [[ -d "$target" && -z "$(find "$target" -mindepth 1 -maxdepth 1)" ]] \
+    || die "PREFIX exists and is not a GameSir Connect install, refusing to replace it: $PREFIX"
+fi
+
 mkdir -p "$CACHE"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+swap=""
+cleanup() {
+  rm -rf "$work"
+  # Only drop the unfinished copy. swap/old, if still there, is the user's previous install.
+  if [[ -n "$swap" ]]; then
+    rm -rf "$swap/new"
+    rmdir "$swap" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
 
 # 1. Official installer (the supported release, verified against the pinned sha512)
 if [[ -n "${INSTALLER:-}" ]]; then
@@ -119,16 +140,35 @@ fi
 
 # 8. Install
 log "Installing to $PREFIX"
-mkdir -p "$(dirname "$PREFIX")"
-rm -rf "$PREFIX.new"
-mv "$stage" "$PREFIX.new"
-rm -rf "$PREFIX"
-mv "$PREFIX.new" "$PREFIX"
+mkdir -p "$(dirname "$target")"
+swap="$(mktemp -d "$target.swap.XXXXXX")"
+mv "$stage" "$swap/new"
+# Move the previous install aside instead of deleting it first, so a failure can restore it.
+if [[ -e "$target" ]]; then
+  mv "$target" "$swap/old"
+fi
+if ! mv "$swap/new" "$target"; then
+  if [[ -e "$swap/old" ]]; then
+    mv "$swap/old" "$target" || die "install failed; the previous install is in $swap/old"
+  fi
+  die "could not move the new install to $target"
+fi
+rm -rf "$swap" || echo "warning: could not remove the previous install, delete it manually: $swap" >&2
 chmod 4755 "$PREFIX/chrome-sandbox" 2>/dev/null || true
 
-install -Dm755 "$HERE/gamesir-connect" "$HOME/.local/bin/gamesir-connect"
+launcher="$HOME/.local/bin/gamesir-connect"
+install -Dm755 "$HERE/gamesir-connect" "$launcher"
+# Point the installed launcher at a non-default PREFIX (GAMESIR_CONNECT_PREFIX still overrides).
+if [[ "$PREFIX" != "$default_prefix" ]]; then
+  script="$(<"$launcher")"
+  line='DEFAULT_PREFIX="$HOME/.local/share/gamesir-connect"'
+  printf -v baked 'DEFAULT_PREFIX=%q' "$PREFIX"
+  printf '%s\n' "${script/"$line"/"$baked"}" > "$launcher"
+fi
 mkdir -p "$HOME/.local/share/applications"
-sed "s|@PREFIX@|$PREFIX|g; s|@BIN@|$HOME/.local/bin/gamesir-connect|g" "$HERE/gamesir-connect.desktop.in" \
+# Escape the characters that are special in a sed replacement.
+icon_prefix="$(printf '%s' "$PREFIX" | sed 's/[\\&|]/\\&/g')"
+sed "s|@PREFIX@|$icon_prefix|g; s|@BIN@|$HOME/.local/bin/gamesir-connect|g" "$HERE/gamesir-connect.desktop.in" \
   > "$HOME/.local/share/applications/gamesir-connect.desktop"
 install -Dm644 "$PREFIX/resources/app/dist/electron/static/icon.ico" "$PREFIX/icon.ico"
 
