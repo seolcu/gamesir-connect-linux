@@ -16,6 +16,10 @@ APP_SHA512="6laYQZNWdPsHZZgJdxly4DvbpXSmbvLU4MchAfJk/MrmZIY2onKDqELB2ElAVJzsn1u3
 ELECTRON_VER=13.6.9
 NODE_HID_VER=2.2.0
 
+# Fail a download that cannot connect or has stopped receiving, instead of waiting forever: a
+# signal sent to build.sh is only handled once curl returns. No --max-time, so slow lines finish.
+CURL_LIMITS=(--connect-timeout 30 --speed-limit 1 --speed-time 60)
+
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
@@ -84,7 +88,7 @@ else
   setup="$CACHE/GameSir-Connect-Setup-$APP_VER.exe"
   if [[ ! -f "$setup" ]] || [[ "$(openssl dgst -sha512 -binary "$setup" | base64 -w0)" != "$APP_SHA512" ]]; then
     log "Downloading GameSir Connect $APP_VER"
-    curl -fL --progress-bar -o "$setup.part" "$FEED/$APP_VER/GameSir%20Connect%20Setup%20$APP_VER.exe"
+    curl "${CURL_LIMITS[@]}" -fL --progress-bar -o "$setup.part" "$FEED/$APP_VER/GameSir%20Connect%20Setup%20$APP_VER.exe"
     mv "$setup.part" "$setup"
   fi
   got="$(openssl dgst -sha512 -binary "$setup" | base64 -w0)"
@@ -104,10 +108,10 @@ res="$work/win/resources"
 ez="$CACHE/electron-v$ELECTRON_VER-linux-x64.zip"
 if [[ ! -f "$ez" ]]; then
   log "Downloading Electron $ELECTRON_VER"
-  curl -fL --progress-bar -o "$ez.part" "https://github.com/electron/electron/releases/download/v$ELECTRON_VER/electron-v$ELECTRON_VER-linux-x64.zip"
+  curl "${CURL_LIMITS[@]}" -fL --progress-bar -o "$ez.part" "https://github.com/electron/electron/releases/download/v$ELECTRON_VER/electron-v$ELECTRON_VER-linux-x64.zip"
   mv "$ez.part" "$ez"
 fi
-curl -fsSL -o "$CACHE/SHASUMS256-$ELECTRON_VER.txt" "https://github.com/electron/electron/releases/download/v$ELECTRON_VER/SHASUMS256.txt"
+curl "${CURL_LIMITS[@]}" -fsSL -o "$CACHE/SHASUMS256-$ELECTRON_VER.txt" "https://github.com/electron/electron/releases/download/v$ELECTRON_VER/SHASUMS256.txt"
 want="$(grep " \*electron-v$ELECTRON_VER-linux-x64.zip\$" "$CACHE/SHASUMS256-$ELECTRON_VER.txt" | cut -d' ' -f1)"
 [[ "$(sha256sum "$ez" | cut -d' ' -f1)" == "$want" ]] || die "Electron sha256 mismatch"
 
@@ -129,7 +133,7 @@ log "Replacing native modules"
 nm="$stage/resources/app/node_modules"
 fetch() {
   if [[ ! -f "$CACHE/$1" ]]; then
-    curl -fsSL -o "$CACHE/$1.part" "$2"
+    curl "${CURL_LIMITS[@]}" -fsSL -o "$CACHE/$1.part" "$2"
     mv "$CACHE/$1.part" "$CACHE/$1"
   fi
 }
