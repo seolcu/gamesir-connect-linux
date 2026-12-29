@@ -446,9 +446,10 @@ test_refuses_unreadable_dir() {
 
 # Test 14: a signal during the swap leaves the previous install in place.
 test_interrupted_swap_restores() {
-  local real_mv sig t
+  local real_mv sig t status want
   real_mv="$(type -P mv)"
-  for sig in TERM HUP; do
+  for sig in INT:130 TERM:143 HUP:129; do
+    want="${sig#*:}" sig="${sig%:*}"
     t="$TMP/t14-$sig"
     setup_env "$t"
     run_build "$t" "$t/app" >/dev/null
@@ -465,10 +466,10 @@ fi
 exec "$real_mv" "\$@"
 EOF
     chmod +x "$t/bin/mv"
-    if run_build "$t" "$t/app" >/dev/null 2>&1; then
-      fail "expected build.sh to stop on $sig"
-    fi
+    status=0
+    run_build "$t" "$t/app" >/dev/null 2>&1 || status=$?
     [[ -f "$t/signalled" ]] || fail "$sig was never sent"
+    [[ "$status" == "$want" ]] || fail "$sig: expected exit $want, got $status"
     [[ -f "$t/app/previous" && -x "$t/app/electron" ]] || fail "previous install was lost on $sig"
     [[ -z "$(find "$t" -maxdepth 1 -name 'app?*')" ]] || fail "temporary directories were left behind"
   done
@@ -483,12 +484,22 @@ check_one_install() {
   [[ -z "$(find "$t" -maxdepth 1 -name 'app?*')" ]] || fail "$what: temporary directories were left behind"
 }
 
+# Check that the run that installed $1/app also wrote its launcher and menu entry.
+check_finished() {
+  local t="$1" what="$2"
+  [[ -x "$t/home/.local/bin/gamesir-connect" ]] || fail "$what: launcher not installed"
+  [[ -f "$t/home/.local/share/applications/gamesir-connect.desktop" ]] \
+    || fail "$what: desktop entry not created"
+}
+
 # Test 15: a signal to build.sh around either move of the swap ends with one complete install.
+# Before the new install is in place that is the previous one; after, the run is finished.
 # The stubs fix the order. mv sends the signal before or after moving. If build.sh starts its
 # cleanup while mv is still running, mv does its move in the middle of that cleanup.
 test_signal_around_swap() {
-  local sig move when what t status
-  for sig in INT TERM HUP; do
+  local sig move when what t status want
+  for sig in INT:130 TERM:143 HUP:129; do
+    want="${sig#*:}" sig="${sig%:*}"
     for move in old new; do
       for when in before after; do
         what="$sig $when moving the $move install"
@@ -496,6 +507,7 @@ test_signal_around_swap() {
         setup_env "$t"
         run_build "$t" "$t/app" >/dev/null
         touch "$t/app/previous"
+        rm -r "$t/home/.local"  # so that only this run can have written the launcher and menu entry
         rm "$t/bin/mv" "$t/bin/rmdir"
         cat > "$t/bin/mv" <<EOF
 #!/usr/bin/env bash
@@ -530,7 +542,14 @@ EOF
         run_build "$t" "$t/app" >/dev/null 2>&1 || status=$?
         [[ -f "$t/signalled" ]] || fail "$what: the signal was never sent"
         check_one_install "$t" "$what"
-        [[ "$status" != 0 ]] || fail "$what: build.sh reported success"
+        if [[ $move == old ]]; then
+          [[ -f "$t/app/previous" ]] || fail "$what: previous install was lost"
+          [[ "$status" == "$want" ]] || fail "$what: expected exit $want, got $status"
+        else
+          [[ ! -e "$t/app/previous" ]] || fail "$what: the new install is not in place"
+          check_finished "$t" "$what"
+          [[ "$status" == 0 ]] || fail "$what: build.sh finished the install but exited $status"
+        fi
       done
     done
   done
@@ -561,7 +580,8 @@ EOF
     [[ -f "$t/signalled" ]] || fail "$sig was never sent"
     check_one_install "$t" "second signal $sig"
     [[ -f "$t/app/previous" ]] || fail "second signal $sig: previous install was lost"
-    [[ "$status" != 0 ]] || fail "second signal $sig: build.sh reported success"
+    # The first signal is the TERM, so it decides the exit status.
+    [[ "$status" == 143 ]] || fail "second signal $sig: expected exit 143, got $status"
   done
   echo "PASS: test_second_signal_during_restore"
 }
@@ -641,6 +661,123 @@ EOF
   echo "PASS: test_refuses_mount_point"
 }
 
+# Test 20: a signal to build.sh alone before the swap leaves no temporary directory and no
+# running child behind. The 7z stub keeps working for a while after it sends the signal.
+test_signal_to_build_only() {
+  local sig t status want
+  for sig in INT:130 TERM:143 HUP:129; do
+    want="${sig#*:}" sig="${sig%:*}"
+    t="$TMP/t20-$sig"
+    setup_env "$t"
+    mkdir -p "$t/tmp"
+    mv "$t/bin/7z" "$t/bin/7z-real"
+    cat > "$t/bin/7z" <<EOF
+#!/usr/bin/env bash
+touch "$t/signalled"
+kill -$sig "\$PPID"
+# A build.sh that cleans up now removes its temporary directory under this command.
+for ((i = 0; i < 25; i++)); do
+  compgen -G "$t/tmp/*" >/dev/null || break
+  "$(type -P sleep)" 0.02
+done
+"$t/bin/7z-real" "\$@"
+touch "$t/child-done"
+EOF
+    chmod +x "$t/bin/7z"
+    status=0
+    TMPDIR="$t/tmp" run_build "$t" "$t/app" >/dev/null 2>&1 || status=$?
+    [[ -f "$t/signalled" ]] || fail "$sig was never sent"
+    [[ -f "$t/child-done" ]] || fail "$sig: build.sh exited while its child was still running"
+    [[ -z "$(find "$t/tmp" -mindepth 1)" ]] || fail "$sig: temporary directory was left behind"
+    [[ ! -e "$t/app" ]] || fail "$sig: installed after the signal"
+    [[ "$status" == "$want" ]] || fail "$sig: expected exit $want, got $status"
+  done
+  echo "PASS: test_signal_to_build_only"
+}
+
+# Test 21: a signal while the temporary directory is being created does not leave it behind.
+test_signal_during_mktemp() {
+  local sig t status
+  for sig in INT TERM HUP; do
+    t="$TMP/t21-$sig"
+    setup_env "$t"
+    mkdir -p "$t/tmp"
+    rm "$t/bin/mktemp"
+    cat > "$t/bin/mktemp" <<EOF
+#!/usr/bin/env bash
+"$(type -P mktemp)" "\$@"
+touch "$t/signalled"
+kill -$sig "\$PPID"
+EOF
+    chmod +x "$t/bin/mktemp"
+    status=0
+    TMPDIR="$t/tmp" run_build "$t" "$t/app" >/dev/null 2>&1 || status=$?
+    [[ -f "$t/signalled" ]] || fail "$sig was never sent"
+    [[ -z "$(find "$t/tmp" -mindepth 1)" ]] || fail "$sig: temporary directory was left behind"
+    [[ "$status" != 0 ]] || fail "$sig: build.sh reported success"
+  done
+  echo "PASS: test_signal_during_mktemp"
+}
+
+# Test 22: like Ctrl-C, a signal that also kills the final mv right after it moved the new
+# install still finishes the launcher and menu entry.
+test_signal_kills_final_mv() {
+  local sig t status
+  for sig in INT TERM HUP; do
+    t="$TMP/t22-$sig"
+    setup_env "$t"
+    run_build "$t" "$t/app" >/dev/null
+    rm -r "$t/home/.local"
+    rm "$t/bin/mv"
+    cat > "$t/bin/mv" <<EOF
+#!/usr/bin/env bash
+"$(type -P mv)" "\$@"
+if [[ "\$1" == */new && "\$2" == "$t/app" ]]; then
+  touch "$t/signalled"
+  kill -$sig "\$PPID" "\$\$"
+fi
+EOF
+    chmod +x "$t/bin/mv"
+    status=0
+    run_build "$t" "$t/app" >/dev/null 2>&1 || status=$?
+    [[ -f "$t/signalled" ]] || fail "$sig was never sent"
+    check_one_install "$t" "$sig killing the final mv"
+    check_finished "$t" "$sig killing the final mv"
+    [[ "$status" == 0 ]] || fail "$sig killing the final mv: build.sh exited $status"
+  done
+  echo "PASS: test_signal_kills_final_mv"
+}
+
+# Test 23: every download gives up on a server that cannot be reached or stops sending, and
+# none has a total time limit that would cut off a slow one.
+test_downloads_have_limits() {
+  local t="$TMP/t23"
+  setup_env "$t"
+  setup_update_server "$t"
+  mv "$t/bin/curl" "$t/bin/curl-server"
+  cat > "$t/bin/curl" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' " \$* " >> "$t/curl.args"
+exec "$t/bin/curl-server" "\$@"
+EOF
+  chmod +x "$t/bin/curl"
+
+  PATH="$t/bin" HOME="$t/home" CACHE="$t/cache" PREFIX="$t/prefix" CURL_LOG="$t/curl.log" \
+    "$REPO_ROOT/build.sh" >/dev/null || fail "build.sh failed"
+
+  local calls=0 args limit
+  while IFS= read -r args; do
+    calls=$((calls + 1))
+    for limit in '--connect-timeout 30' '--speed-limit 1' '--speed-time 60'; do
+      [[ "$args" == *" $limit "* ]] || fail "curl call without $limit:$args"
+    done
+    [[ "$args" != *" --max-time "* && "$args" != *" -m "* ]] || fail "curl call has a total limit:$args"
+  done < "$t/curl.args"
+  # Installer, Electron, its checksums and node-hid.
+  [[ "$calls" == 4 ]] || fail "expected 4 downloads, saw $calls"
+  echo "PASS: test_downloads_have_limits"
+}
+
 # Run every test, or only the ones named on the command line.
 if [[ $# -eq 0 ]]; then
   set -- test_missing_python3 test_atomic_fetch test_fresh_install_dirs \
@@ -649,6 +786,7 @@ if [[ $# -eq 0 ]]; then
     test_refuses_unrelated_dir test_failed_swap_keeps_install test_undeletable_old_install \
     test_symlinked_default_prefix test_refuses_unreadable_dir test_interrupted_swap_restores \
     test_signal_around_swap test_second_signal_during_restore test_signal_after_swap \
-    test_desktop_exec_quoting test_refuses_mount_point
+    test_desktop_exec_quoting test_refuses_mount_point test_signal_to_build_only \
+    test_signal_during_mktemp test_signal_kills_final_mv test_downloads_have_limits
 fi
 for t in "$@"; do "$t"; done

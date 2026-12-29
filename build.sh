@@ -16,6 +16,10 @@ APP_SHA512="6laYQZNWdPsHZZgJdxly4DvbpXSmbvLU4MchAfJk/MrmZIY2onKDqELB2ElAVJzsn1u3
 ELECTRON_VER=13.6.9
 NODE_HID_VER=2.2.0
 
+# Fail a download that cannot connect or has stopped receiving, instead of waiting forever: a
+# signal sent to build.sh is only handled once curl returns. No --max-time, so slow lines finish.
+CURL_LIMITS=(--connect-timeout 30 --speed-limit 1 --speed-time 60)
+
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
@@ -44,7 +48,7 @@ if mountpoint -q "$target" 2>/dev/null; then
 fi
 
 mkdir -p "$CACHE"
-work="$(mktemp -d)"
+work=""
 swap=""
 cleanup() {
   trap '' INT TERM HUP  # a second signal must not stop the restore
@@ -63,15 +67,18 @@ cleanup() {
     fi
   fi
 }
-# bash runs this once the current command has finished, so no mv is still running during cleanup.
+# bash runs this once the current command has finished, so no command is still writing or moving
+# files during cleanup. A signal sent to build.sh alone therefore waits for, say, a download.
 on_signal() {
   cleanup
   trap - EXIT
   exit "$1"
 }
 trap cleanup EXIT
-# TERM and HUP are only trapped for the swap: until then they stop a long download at once.
 trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+work="$(mktemp -d)"
 
 # 1. Official installer (the supported release, verified against the pinned sha512)
 if [[ -n "${INSTALLER:-}" ]]; then
@@ -81,7 +88,7 @@ else
   setup="$CACHE/GameSir-Connect-Setup-$APP_VER.exe"
   if [[ ! -f "$setup" ]] || [[ "$(openssl dgst -sha512 -binary "$setup" | base64 -w0)" != "$APP_SHA512" ]]; then
     log "Downloading GameSir Connect $APP_VER"
-    curl -fL --progress-bar -o "$setup.part" "$FEED/$APP_VER/GameSir%20Connect%20Setup%20$APP_VER.exe"
+    curl "${CURL_LIMITS[@]}" -fL --progress-bar -o "$setup.part" "$FEED/$APP_VER/GameSir%20Connect%20Setup%20$APP_VER.exe"
     mv "$setup.part" "$setup"
   fi
   got="$(openssl dgst -sha512 -binary "$setup" | base64 -w0)"
@@ -101,10 +108,10 @@ res="$work/win/resources"
 ez="$CACHE/electron-v$ELECTRON_VER-linux-x64.zip"
 if [[ ! -f "$ez" ]]; then
   log "Downloading Electron $ELECTRON_VER"
-  curl -fL --progress-bar -o "$ez.part" "https://github.com/electron/electron/releases/download/v$ELECTRON_VER/electron-v$ELECTRON_VER-linux-x64.zip"
+  curl "${CURL_LIMITS[@]}" -fL --progress-bar -o "$ez.part" "https://github.com/electron/electron/releases/download/v$ELECTRON_VER/electron-v$ELECTRON_VER-linux-x64.zip"
   mv "$ez.part" "$ez"
 fi
-curl -fsSL -o "$CACHE/SHASUMS256-$ELECTRON_VER.txt" "https://github.com/electron/electron/releases/download/v$ELECTRON_VER/SHASUMS256.txt"
+curl "${CURL_LIMITS[@]}" -fsSL -o "$CACHE/SHASUMS256-$ELECTRON_VER.txt" "https://github.com/electron/electron/releases/download/v$ELECTRON_VER/SHASUMS256.txt"
 want="$(grep " \*electron-v$ELECTRON_VER-linux-x64.zip\$" "$CACHE/SHASUMS256-$ELECTRON_VER.txt" | cut -d' ' -f1)"
 [[ "$(sha256sum "$ez" | cut -d' ' -f1)" == "$want" ]] || die "Electron sha256 mismatch"
 
@@ -126,7 +133,7 @@ log "Replacing native modules"
 nm="$stage/resources/app/node_modules"
 fetch() {
   if [[ ! -f "$CACHE/$1" ]]; then
-    curl -fsSL -o "$CACHE/$1.part" "$2"
+    curl "${CURL_LIMITS[@]}" -fsSL -o "$CACHE/$1.part" "$2"
     mv "$CACHE/$1.part" "$CACHE/$1"
   fi
 }
@@ -166,8 +173,6 @@ fi
 # 8. Install
 log "Installing to $PREFIX"
 mkdir -p "$(dirname "$target")"
-trap 'on_signal 143' TERM
-trap 'on_signal 129' HUP
 swap="$(mktemp -d "$target.swap.XXXXXX")"
 mv "$stage" "$swap/new"
 # Finish the new copy before the swap, so that it is complete whenever it is in place.
@@ -177,7 +182,16 @@ install -Dm644 "$swap/new/resources/app/dist/electron/static/icon.ico" "$swap/ne
 if [[ -e "$target" ]]; then
   mv "$target" "$swap/old"
 fi
-mv "$swap/new" "$target" || die "could not move the new install to $target"
+# From here a signal only counts if the new install did not get into place. Children still get the
+# default action, so Ctrl-C can stop mv: go by whether the rename happened, not by mv's status.
+interrupted=""
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
+trap 'interrupted=129' HUP
+if ! mv "$swap/new" "$target" && [[ -e "$swap/new" ]]; then
+  [[ -z "$interrupted" ]] || exit "$interrupted"  # cleanup restores the previous install
+  die "could not move the new install to $target"
+fi
 # Only quick steps are left. Finish them, or the launcher may not point at the new install.
 trap '' INT TERM HUP
 rm -rf "$swap" || true  # cleanup reports anything left behind
