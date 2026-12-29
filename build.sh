@@ -44,7 +44,7 @@ if mountpoint -q "$target" 2>/dev/null; then
 fi
 
 mkdir -p "$CACHE"
-work="$(mktemp -d)"
+work=""
 swap=""
 cleanup() {
   trap '' INT TERM HUP  # a second signal must not stop the restore
@@ -63,15 +63,18 @@ cleanup() {
     fi
   fi
 }
-# bash runs this once the current command has finished, so no mv is still running during cleanup.
+# bash runs this once the current command has finished, so no command is still writing or moving
+# files during cleanup. A signal sent to build.sh alone therefore waits for, say, a download.
 on_signal() {
   cleanup
   trap - EXIT
   exit "$1"
 }
 trap cleanup EXIT
-# TERM and HUP are only trapped for the swap: until then they stop a long download at once.
 trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+work="$(mktemp -d)"
 
 # 1. Official installer (the supported release, verified against the pinned sha512)
 if [[ -n "${INSTALLER:-}" ]]; then
@@ -166,8 +169,6 @@ fi
 # 8. Install
 log "Installing to $PREFIX"
 mkdir -p "$(dirname "$target")"
-trap 'on_signal 143' TERM
-trap 'on_signal 129' HUP
 swap="$(mktemp -d "$target.swap.XXXXXX")"
 mv "$stage" "$swap/new"
 # Finish the new copy before the swap, so that it is complete whenever it is in place.
@@ -177,7 +178,16 @@ install -Dm644 "$swap/new/resources/app/dist/electron/static/icon.ico" "$swap/ne
 if [[ -e "$target" ]]; then
   mv "$target" "$swap/old"
 fi
-mv "$swap/new" "$target" || die "could not move the new install to $target"
+# From here a signal only counts if the new install did not get into place. Children still get the
+# default action, so Ctrl-C can stop mv: go by whether the rename happened, not by mv's status.
+interrupted=""
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
+trap 'interrupted=129' HUP
+if ! mv "$swap/new" "$target" && [[ -e "$swap/new" ]]; then
+  [[ -z "$interrupted" ]] || exit "$interrupted"  # cleanup restores the previous install
+  die "could not move the new install to $target"
+fi
 # Only quick steps are left. Finish them, or the launcher may not point at the new install.
 trap '' INT TERM HUP
 rm -rf "$swap" || true  # cleanup reports anything left behind
